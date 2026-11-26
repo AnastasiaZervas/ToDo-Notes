@@ -1,0 +1,21 @@
+[Unit]
+Description=ToDo Notes desktop widget
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionEnvironment=DISPLAY
+# give up if it keeps crashing right after start (5 starts within 60 s)
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# let the compositor and wallpaper settle after login
+ExecStartPre=/bin/sleep 3
+ExecStart=@PYTHON@ "@APP@"
+Environment=PYTHONUNBUFFERED=1
+# restart after a crash; "Quit widget" exits cleanly (code 0) and stays closed
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

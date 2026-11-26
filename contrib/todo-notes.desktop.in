@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ToDo Notes
+Comment=Local, customizable to-do notes for the desktop
+Exec=@PYTHON@ "@APP@"
+Terminal=false
+Categories=Utility;
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3

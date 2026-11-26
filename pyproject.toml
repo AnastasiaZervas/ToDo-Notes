@@ -1,0 +1,10 @@
+# Tool configuration only. ToDo Notes is a single-file application that
+# depends on the system's PyGObject/GTK 3, so it is not packaged for pip.
+
+[tool.ruff]
+line-length = 110
+target-version = "py39"
+
+[tool.ruff.lint]
+# syntax errors and pyflakes (unused imports/variables, undefined names)
+select = ["E9", "F"]
