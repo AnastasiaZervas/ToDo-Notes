@@ -107,10 +107,24 @@ class ColourTests(unittest.TestCase):
         a = app.legible_alpha(fg, bg, white, 0.3)
         self.assertGreater(a, 0.3)
         self.assertLessEqual(a, 1.0)
-        self.assertGreaterEqual(app.contrast(fg, app.mix(bg, white, a)), 6.0 - 0.2)
+        self.assertGreaterEqual(app.contrast(fg, app.mix(bg, white, a)), app.READABLE_CONTRAST - 0.2)
 
     def test_legible_alpha_keeps_the_choice_when_already_readable(self):
         self.assertEqual(app.legible_alpha("#e6e9f5", "#10121c", "#202830", 0.5), 0.5)
+
+    def test_effective_alpha_respects_the_readability_switch(self):
+        n = app.new_note()
+        n["alpha"] = app.MIN_ALPHA
+        raised = app.effective_alpha(n, True, "#ffffff")       # bright wallpaper behind
+        self.assertGreater(raised, app.MIN_ALPHA)
+        n["readable"] = False
+        self.assertEqual(app.effective_alpha(n, True, "#ffffff"), app.MIN_ALPHA)
+        self.assertEqual(app.effective_alpha(n, False, None), app.MIN_ALPHA)  # even without blur
+
+    def test_effective_alpha_on_a_dark_wallpaper_is_the_users_choice(self):
+        n = app.new_note()
+        n["alpha"] = 0.2
+        self.assertEqual(app.effective_alpha(n, True, "#101418"), 0.2)
 
     def test_parse_hex_falls_back(self):
         self.assertLess(app.luminance(app.parse_hex("garbage")), 0.2)
@@ -246,6 +260,84 @@ class BlurTests(unittest.TestCase):
         self.assertIsNone(app.blur_cover(bad, 64, 36))
 
 
+class WallpaperTests(unittest.TestCase):
+    KDE_CONFIG = """
+[Containments][1][General]
+ToolBoxButtonState=topcenter
+
+[Containments][1][Wallpaper][org.kde.color][General]
+Color=30,30,30
+
+[Containments][1][Wallpaper][org.kde.image][General]
+Image=file:///home/u/Pictures/lake.jpg
+SlidePaths=/usr/share/wallpapers/
+"""
+
+    def test_kde_config_is_parsed(self):
+        self.assertEqual(app.kde_wallpaper(self.KDE_CONFIG), "file:///home/u/Pictures/lake.jpg")
+        self.assertIsNone(app.kde_wallpaper("[General]\nImage=/not/a/wallpaper.png\n"))
+
+    def test_image_path(self):
+        self.assertEqual(app.image_path("file:///home/u/a%20b.png"), "/home/u/a b.png")
+        self.assertEqual(app.image_path("'/usr/share/backgrounds/x.png'"), "/usr/share/backgrounds/x.png")
+        self.assertIsNone(app.image_path(""))
+        self.assertIsNone(app.image_path("relative.png"))
+
+    def test_kde_package_picks_the_largest_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            images = os.path.join(d, "contents", "images")
+            os.makedirs(images)
+            for name in ("1280x800.png", "3840x2160.png", "1920x1080.png"):
+                open(os.path.join(images, name), "w").close()
+            self.assertEqual(app.kde_package_image(d), os.path.join(images, "3840x2160.png"))
+        self.assertIsNone(app.kde_package_image("/nonexistent"))
+
+    def test_missing_schema_does_not_abort(self):
+        self.assertIsNone(app.gsettings("org.example.does.not.exist"))
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_quit_flag(self):
+        self.assertTrue(app.parse_args(["--quit"]).quit)
+        self.assertFalse(app.parse_args([]).quit)
+
+    def test_version_exits(self):
+        with self.assertRaises(SystemExit) as cm:
+            with open(os.devnull, "w") as null:
+                old, sys.stdout = sys.stdout, null
+                try:
+                    app.parse_args(["--version"])
+                finally:
+                    sys.stdout = old
+        self.assertEqual(cm.exception.code, 0)
+
+
+class EnvironmentTests(unittest.TestCase):
+    def test_xwayland_is_chosen_on_a_wayland_session(self):
+        self.assertTrue(app._prefer_xwayland({"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"}))
+
+    def test_x11_session_is_left_alone(self):
+        self.assertFalse(app._prefer_xwayland({"DISPLAY": ":0"}))
+
+    def test_wayland_without_xwayland_is_left_alone(self):
+        self.assertFalse(app._prefer_xwayland({"WAYLAND_DISPLAY": "wayland-0"}))
+
+    def test_explicit_backend_wins(self):
+        env = {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0", "GDK_BACKEND": "wayland"}
+        self.assertFalse(app._prefer_xwayland(env))
+
+    def test_time_locale_is_one_the_system_has(self):
+        import locale
+
+        before = locale.setlocale(locale.LC_TIME)
+        name = app._english_time_locale()
+        self.assertEqual(locale.setlocale(locale.LC_TIME), before)  # no side effect
+        if name is not None:
+            self.assertIn(name, ("en_GB.UTF-8", "en_US.UTF-8", "C.UTF-8"))
+            locale.setlocale(locale.LC_TIME, name)  # really available
+            locale.setlocale(locale.LC_TIME, before)
+
+
 class ModelTests(unittest.TestCase):
     def test_new_note_defaults(self):
         n = app.new_note()
@@ -255,6 +347,16 @@ class ModelTests(unittest.TestCase):
 
     def test_new_note_ids_are_unique(self):
         self.assertNotEqual(app.new_note()["id"], app.new_note()["id"])
+
+    def test_pasted_line_breaks_become_spaces(self):
+        self.assertEqual(app.one_paragraph("buy milk\nand bread"), "buy milk and bread")
+        self.assertEqual(app.one_paragraph("  a \r\n\r\n  b  "), "a b")
+        self.assertEqual(app.one_paragraph("no breaks here"), "no breaks here")
+
+    def test_the_last_note_cannot_be_deleted(self):
+        self.assertFalse(app.may_delete_note(0))
+        self.assertFalse(app.may_delete_note(1))
+        self.assertTrue(app.may_delete_note(2))
 
     def test_version_string(self):
         self.assertRegex(app.__version__, r"^\d+\.\d+\.\d+$")

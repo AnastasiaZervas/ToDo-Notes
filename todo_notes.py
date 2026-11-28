@@ -12,8 +12,10 @@ Layout concept: a calm card. Title and progress on top, round-check tasks in
 the middle (each with an optional deadline chip and colour), one add-field at
 the bottom. Secondary controls are muted, never faded.
 """
+import argparse
 import datetime as dt
 import json
+import locale
 import math
 import os
 import re
@@ -24,17 +26,51 @@ import sys
 import tempfile
 import uuid
 
-# The whole UI is English. Keep GTK's own widgets (the calendar's month and day
-# names) consistent with it whatever the system locale is. Must run before GTK loads.
-os.environ["LC_TIME"] = "en_GB.UTF-8"
+
+def _english_time_locale():
+    """First English locale this system really has, or None.
+
+    Forcing a locale that is not generated makes GTK print "Locale not supported by C
+    library", so every candidate is tried before it is used.
+    """
+    previous = locale.setlocale(locale.LC_TIME)
+    try:
+        for name in ("en_GB.UTF-8", "en_US.UTF-8", "C.UTF-8"):
+            try:
+                locale.setlocale(locale.LC_TIME, name)
+            except locale.Error:
+                continue
+            return name
+        return None
+    finally:
+        locale.setlocale(locale.LC_TIME, previous)
+
+
+def _prefer_xwayland(env):
+    """True when GTK should be told to use X11 although the session is Wayland.
+
+    The notes depend on X11 window hints (keep below, hidden from the taskbar) and on
+    absolute window positions. GDK's native Wayland backend has none of these, so a
+    note would float above other windows and show up in the dock. Under XWayland they work.
+    """
+    return bool(env.get("WAYLAND_DISPLAY") and env.get("DISPLAY") and "GDK_BACKEND" not in env)
+
+
+# Both must run before GTK loads.
+# The whole UI is English; keep GTK's own widgets (the calendar's month and day names)
+# consistent with it whatever the system locale is.
+_time_locale = _english_time_locale()
+if _time_locale:
+    os.environ["LC_TIME"] = _time_locale
+if _prefer_xwayland(os.environ):
+    os.environ["GDK_BACKEND"] = "x11"
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-gi.require_version("Pango", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 
 try:  # lets GTK hand us a real cairo.Context in draw handlers (python3-gi-cairo)
     gi.require_foreign("cairo")
@@ -153,12 +189,65 @@ def blur_cover(path, w, h):
     return cur.scale_simple(w, h, bilinear)
 
 
+def gsettings(schema_id):
+    """Gio.Settings for a schema, or None when the schema is not installed.
+
+    Gio.Settings.new() on a missing schema aborts the whole process, which would happen on
+    KDE or XFCE systems without GNOME's schemas, so the schema is looked up first.
+    """
+    source = Gio.SettingsSchemaSource.get_default()
+    if source is None or source.lookup(schema_id, True) is None:
+        return None
+    return Gio.Settings.new(schema_id)
+
+
+def image_path(value):
+    """Local path for a wallpaper setting (file:// URI or plain path), else None."""
+    value = (value or "").strip().strip("'\"")
+    if value.startswith("file://"):
+        return Gio.File.new_for_uri(value).get_path()
+    return value if value.startswith("/") else None
+
+
+def kde_wallpaper(text):
+    """First desktop wallpaper in KDE Plasma's plasma-org.kde.plasma.desktop-appletsrc."""
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            section = line
+        elif line.startswith("Image=") and "[Wallpaper][org.kde.image]" in section:
+            return line[len("Image="):].strip()
+    return None
+
+
+def kde_package_image(folder):
+    """Largest image of a Plasma wallpaper package (a folder with contents/images/WxH.ext)."""
+    images = os.path.join(folder, "contents", "images")
+    try:
+        names = os.listdir(images)
+    except OSError:
+        return None
+    best, best_area = None, -1
+    for name in names:
+        m = re.match(r"(\d+)x(\d+)\.\w+$", name)
+        area = int(m.group(1)) * int(m.group(2)) if m else 0
+        if area > best_area:
+            best, best_area = os.path.join(images, name), area
+    return best
+
+
+def usable_image(path):
+    return bool(path) and os.path.isfile(path) and GdkPixbuf.Pixbuf.get_file_info(path)[0] is not None
+
+
 class Backdrop:
     """Blurred copy of the desktop wallpaper, one per monitor size.
 
-    GNOME gives applications no blur-behind, but notes sit on the desktop layer
+    Desktops give applications no blur-behind, but notes sit on the desktop layer
     right above the wallpaper, so painting a blurred slice of it is the real
-    frosted-glass effect. Falls back to a plain (more opaque) card if the
+    frosted-glass effect. The wallpaper is read from GNOME, Budgie, Cinnamon, MATE,
+    KDE Plasma or XFCE settings. Falls back to a plain (more opaque) card if the
     wallpaper or python3-gi-cairo is unavailable.
     """
 
@@ -166,36 +255,93 @@ class Backdrop:
         self.path = None
         self._surf = {}
         self._pbs = {}
-        self._bg = self._ui = None
-        try:
-            self._bg = Gio.Settings.new("org.gnome.desktop.background")
-            self._ui = Gio.Settings.new("org.gnome.desktop.interface")
-        except (GLib.Error, TypeError):
-            pass
+        self._gnome = gsettings("org.gnome.desktop.background")
+        self._ui = gsettings("org.gnome.desktop.interface")
+        self._cinnamon = gsettings("org.cinnamon.desktop.background")
+        self._mate = gsettings("org.mate.background")
         self.reload()
 
     def watch(self, callback):
-        for s in (self._bg, self._ui):
+        """Instant updates where the desktop notifies through GSettings (others are polled)."""
+        for s in (self._gnome, self._ui, self._cinnamon, self._mate):
             if s is not None:
                 s.connect("changed", lambda *_: callback())
 
-    def _find(self):
-        if self._bg is None:
+    # ---- one reader per desktop; each returns a path or None
+    def _from_gnome(self):
+        if self._gnome is None:
             return None
-        schema = self._bg.props.settings_schema
+        schema = self._gnome.props.settings_schema
         dark = self._ui is not None and self._ui.get_string("color-scheme") == "prefer-dark"
         order = ["picture-uri-dark", "picture-uri"] if dark else ["picture-uri", "picture-uri-dark"]
-        for k in order:
-            if schema.has_key(k):
-                path = Gio.File.new_for_uri(self._bg.get_string(k)).get_path()
-                if path and os.path.isfile(path) and GdkPixbuf.Pixbuf.get_file_info(path)[0]:
+        for key in order:
+            if schema.has_key(key):
+                path = image_path(self._gnome.get_string(key))
+                if usable_image(path):  # a slideshow .xml is not an image
                     return path
-        return None  # e.g. a slideshow .xml: no single image to blur
+        return None
+
+    def _from_cinnamon(self):
+        return image_path(self._cinnamon.get_string("picture-uri")) if self._cinnamon else None
+
+    def _from_mate(self):
+        return image_path(self._mate.get_string("picture-filename")) if self._mate else None
+
+    @staticmethod
+    def _from_kde():
+        conf = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                            "plasma-org.kde.plasma.desktop-appletsrc")
+        try:
+            with open(conf, encoding="utf-8", errors="replace") as f:
+                path = image_path(kde_wallpaper(f.read()))
+        except OSError:
+            return None
+        return kde_package_image(path) if path and os.path.isdir(path) else path
+
+    @staticmethod
+    def _from_xfce():
+        def query(*args):
+            return subprocess.run(["xfconf-query", "-c", "xfce4-desktop", *args],
+                                  capture_output=True, text=True, timeout=2).stdout
+        try:
+            keys = sorted(k for k in query("-l").split() if k.endswith("/last-image"))
+            for key in keys:
+                path = image_path(query("-p", key))
+                if usable_image(path):
+                    return path
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def _find(self):
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+        readers = []
+        if "KDE" in desktop:
+            readers.append(self._from_kde)
+        if "XFCE" in desktop:
+            readers.append(self._from_xfce)
+        if "CINNAMON" in desktop:
+            readers.append(self._from_cinnamon)
+        if "MATE" in desktop:
+            readers.append(self._from_mate)
+        readers += [self._from_gnome, self._from_cinnamon, self._from_mate]
+        for read in readers:
+            path = read()
+            if usable_image(path):
+                return path
+        return None
 
     def reload(self):
         self._surf.clear()
         self._pbs = {}
         self.path = self._find()
+
+    def refresh(self):
+        """Re-read the wallpaper setting; True when it changed (used by the 30 s timer)."""
+        if self._find() != self.path:
+            self.reload()
+            return True
+        return False
 
     def average(self, gw, gh, rx, ry, rw, rh):
         """Mean colour (hex) of the blurred wallpaper under a rectangle of a gw x gh monitor."""
@@ -237,8 +383,10 @@ BASE_CSS = string.Template("""
 .note-window .note-title { font-size: 15pt; font-weight: 700; padding: 1px 6px; }
 .note-window .counter { font-size: 9pt; font-weight: 600; letter-spacing: 0.4px;
     font-feature-settings: "tnum"; padding: 0 6px; }
-.note-window .item-entry { font-size: 11pt; font-weight: 500; }
-.note-window .item-entry.done { font-style: italic; }
+.note-window textview, .note-window textview text { background: transparent; background-image: none; }
+.note-window .item-text { font-size: 11pt; font-weight: 500; }
+.note-window .item-text text { border-radius: 7px; transition: background-color 120ms ease; }
+.note-window .item-text.done { font-style: italic; }
 .note-window .add-entry { font-size: 10.5pt; font-weight: 500; }
 .note-window .item-row { border-radius: 8px; transition: background-color 120ms ease; }
 .note-window button {
@@ -283,7 +431,10 @@ ${s} entry placeholder { color: ${dim}; }
 ${s} entry:focus { background-color: ${fg09}; }
 ${s} entry selection { background-color: ${ac45}; color: ${fg}; }
 ${s} .item-row:hover { background-color: ${fg06}; }
-${s} .item-entry.done { color: ${dim}; }
+${s} textview text { color: ${fg}; caret-color: ${fg}; }
+${s} textview text selection { background-color: ${ac45}; color: ${fg}; }
+${s} .item-text:focus text { background-color: ${fg09}; }
+${s} .item-text.done text { color: ${dim}; }
 ${s} check { border-color: ${dim}; background-color: transparent; }
 ${s} check:hover { border-color: ${ac}; }
 ${s} check:checked, ${s} check:checked:hover { background-color: ${ac}; border-color: ${ac}; }
@@ -346,7 +497,11 @@ def contrast(h1, h2):
     return (a + 0.05) / (b + 0.05)
 
 
-def legible_alpha(fg, bg, backdrop, want, target=6.0):
+MIN_ALPHA = 0.05          # lowest card opacity the slider offers
+READABLE_CONTRAST = 4.5   # WCAG AA for body text: the floor "Keep text readable" enforces
+
+
+def legible_alpha(fg, bg, backdrop, want, target=READABLE_CONTRAST):
     """Lowest tint opacity >= want at which fg text still reads on tint-over-backdrop."""
     a = want
     while a < 1.0 and contrast(fg, mix(bg, backdrop, a)) < target:
@@ -354,14 +509,21 @@ def legible_alpha(fg, bg, backdrop, want, target=6.0):
     return min(a, 1.0)
 
 
+def effective_alpha(n, blurred, backdrop):
+    """Opacity the card is drawn with: the user's choice, raised only if they asked for readable text."""
+    k = note_tokens(n)
+    if not n.get("readable", True):
+        return k["alpha"]
+    if not blurred:  # no blurred backdrop: a see-through card would be unreadable
+        return max(k["alpha"], 0.9)
+    if backdrop:  # do not let a bright wallpaper wash the text out
+        return legible_alpha(k["fg"], k["bg"], backdrop, k["alpha"])
+    return k["alpha"]
+
+
 def note_css(n, cls, blurred=True, backdrop=None):
     k = note_tokens(n)
-    if not blurred:  # no blurred backdrop: a see-through card would be unreadable
-        alpha = max(k["alpha"], 0.9)
-    elif backdrop:  # never let a bright wallpaper wash the text out
-        alpha = legible_alpha(k["fg"], k["bg"], backdrop, k["alpha"])
-    else:
-        alpha = k["alpha"]
+    alpha = effective_alpha(n, blurred, backdrop)
     # muted/dim text is mixed against the colour the card really shows
     card = mix(k["bg"], backdrop, alpha) if (blurred and backdrop) else k["bg"]
     k["muted"], k["dim"] = mix(k["fg"], card, 0.72), mix(k["fg"], card, 0.56)
@@ -501,6 +663,11 @@ def parse_quick(text, today):
 
 
 # --------------------------------------------------------------------------- model
+def one_paragraph(text):
+    """A task is a single paragraph: line breaks (e.g. from a paste) become spaces."""
+    return re.sub(r"\s*[\r\n]+\s*", " ", text).strip()
+
+
 def new_item(text="", **kw):
     it = {"text": text, "done": False, "due": None, "time": None, "color": None, "notified": False}
     it.update(kw)
@@ -519,8 +686,17 @@ def new_note(index=0):
         "color": "#10121c",
         "accent": None,
         "alpha": THEMES["midnight"]["alpha"],
+        "readable": True,
         "items": [new_item()],
     }
+
+
+MIN_NOTES = 1  # at least this many notes always stay on the desktop
+
+
+def may_delete_note(count):
+    """A note can be deleted only while another one remains."""
+    return count > MIN_NOTES
 
 
 class Store:
@@ -554,6 +730,7 @@ class Store:
                 n["theme"] = "midnight"
             n.setdefault("color", "#10121c")
             n.setdefault("accent", None)
+            n.setdefault("readable", True)
             n.setdefault("alpha", THEMES.get(n["theme"], THEMES["midnight"])["alpha"])
             n["items"] = [dict(new_item(), **i) for i in n.get("items", [])]
             if version < DATA_VERSION:  # v3: frosted glass, opacity means "tint" now
@@ -581,9 +758,6 @@ class Store:
 
 
 # --------------------------------------------------------------------------- UI
-STRIKE = Pango.AttrList()
-STRIKE.insert(Pango.attr_strikethrough_new(True))
-
 
 def icon_widget(names, fallback):
     """Theme icon if the icon theme has one, else a plain text glyph."""
@@ -696,49 +870,74 @@ class ItemRow(Gtk.EventBox):
         box = Gtk.Box(spacing=2)
         self.add(box)
 
+        # The check box and the buttons sit at the top of the row, next to the first line of the text,
+        # however many lines the text wraps onto.
         self.check = Gtk.CheckButton()
-        self.check.set_valign(Gtk.Align.CENTER)
+        self.check.set_valign(Gtk.Align.START)
+        self.check.set_margin_top(6)
         self.check.set_active(item["done"])
-        self.entry = Gtk.Entry(text=item["text"], hexpand=True, has_frame=False)
-        self.entry.get_style_context().add_class("item-entry")
-        self.entry.set_placeholder_text("Task")
+
+        # A wrapping TextView instead of a one-line Entry: the task takes as many lines as it needs,
+        # and re-wraps when the note is resized.
+        self.text = Gtk.TextView(hexpand=True)
+        self.text.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.text.set_accepts_tab(False)  # Tab moves to the next control
+        self.text.set_left_margin(6)
+        self.text.set_right_margin(6)
+        self.text.set_top_margin(4)
+        self.text.set_bottom_margin(4)
+        self.text.get_style_context().add_class("item-text")
+        self.buf = self.text.get_buffer()
+        self.buf.set_text(item["text"])
+        self._strike = self.buf.create_tag("strike", strikethrough=True)
 
         self.chip = Gtk.Button()
         self.chip.get_style_context().add_class("due-chip")
-        self.chip.set_valign(Gtk.Align.CENTER)
+        self.chip.set_valign(Gtk.Align.START)
+        self.chip.set_margin_top(4)
         self.chip.set_can_focus(False)
         self.chip.set_no_show_all(True)
         self.chip.set_tooltip_text("Change deadline")
         self.more = icon_button(["view-more-symbolic", "open-menu-symbolic"], "⋯",
                                 "Deadline, colour, delete")
+        self.rm = icon_button(["window-close-symbolic"], "×", "Delete task")
+        for b in (self.more, self.rm):
+            b.set_valign(Gtk.Align.START)
+            b.set_margin_top(2)
 
         box.pack_start(self.check, False, False, 2)
-        box.pack_start(self.entry, True, True, 0)
+        box.pack_start(self.text, True, True, 0)
         box.pack_start(self.chip, False, False, 0)
         box.pack_start(self.more, False, False, 0)
-        self.rm = icon_button(["window-close-symbolic"], "×", "Delete task")
         box.pack_start(self.rm, False, False, 0)
-        self.rm.connect("clicked", lambda *_: win.remove_row(self))
 
         self._apply_done()
         self._apply_color()
         self.refresh_due(dt.datetime.now())
         self.check.connect("toggled", self._on_toggle)
-        self.entry.connect("changed", self._on_changed)
-        self.entry.connect("activate", lambda *_: win.insert_after(self))
-        self.entry.connect("key-press-event", self._on_key)
+        self.buf.connect("changed", self._on_changed)
+        self.text.connect("key-press-event", self._on_key)
+        self.rm.connect("clicked", lambda *_: win.remove_row(self))
         self.more.connect("clicked", self._open_menu)
         self.chip.connect("clicked", self._open_menu)
 
+    def get_text(self):
+        return self.buf.get_text(self.buf.get_start_iter(), self.buf.get_end_iter(), False)
+
+    def focus(self, at_end=True):
+        self.text.grab_focus()
+        self.buf.place_cursor(self.buf.get_end_iter() if at_end else self.buf.get_start_iter())
+
     # ---- state -> look
     def _apply_done(self):
-        ctx = self.entry.get_style_context()
+        ctx = self.text.get_style_context()
+        start, end = self.buf.get_bounds()
+        self.buf.remove_tag(self._strike, start, end)
         if self.item["done"]:
             ctx.add_class("done")
-            self.entry.set_attributes(STRIKE)
+            self.buf.apply_tag(self._strike, start, end)
         else:
             ctx.remove_class("done")
-            self.entry.set_attributes(Pango.AttrList())
 
     def _apply_color(self):
         ctx = self.check.get_style_context()
@@ -772,19 +971,41 @@ class ItemRow(Gtk.EventBox):
         self.refresh_due(dt.datetime.now())
         self.win.changed()
 
-    def _on_changed(self, entry):
-        self.item["text"] = entry.get_text()
+    def _on_changed(self, buf):
+        text = self.get_text()
+        if "\n" in text or "\r" in text:
+            # a pasted line break: a task is one paragraph. Fix it after this signal, not inside it.
+            GLib.idle_add(self._flatten)
+            return
+        self.item["text"] = text
+        if self.item["done"]:
+            self._apply_done()  # newly typed characters must be struck through too
         self.win.changed()
 
-    def _on_key(self, entry, ev):
+    def _flatten(self):
+        self.buf.set_text(one_paragraph(self.get_text()))
+        self.buf.place_cursor(self.buf.get_end_iter())
+        return False
+
+    def _cursor_on_edge_line(self, first):
+        """True when the cursor is on the first (or last) displayed line of this task."""
+        cursor = self.buf.get_iter_at_mark(self.buf.get_insert())
+        edge = self.buf.get_start_iter() if first else self.buf.get_end_iter()
+        return self.text.get_iter_location(cursor).y == self.text.get_iter_location(edge).y
+
+    def _on_key(self, view, ev):
         key = ev.keyval
-        if key == Gdk.KEY_BackSpace and not entry.get_text():
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.win.insert_after(self)  # Enter starts a new task; long text wraps by itself
+            return True
+        if key == Gdk.KEY_BackSpace and self.buf.get_char_count() == 0:
             self.win.remove_row(self, focus_prev=True)
             return True
-        if key == Gdk.KEY_Up:
+        # Up/Down move inside a wrapped task first, and to the neighbouring task from its edge lines
+        if key == Gdk.KEY_Up and self._cursor_on_edge_line(first=True):
             self.win.focus_neighbor(self, -1)
             return True
-        if key == Gdk.KEY_Down:
+        if key == Gdk.KEY_Down and self._cursor_on_edge_line(first=False):
             self.win.focus_neighbor(self, +1)
             return True
         return False
@@ -919,6 +1140,9 @@ class NoteWindow(Gtk.Window):
         self._delete_armed = False
         self._geom_timer = 0
         self._pos = (note["x"], note["y"])  # root position, for the blurred backdrop
+        self._tick_id = 0                   # frame-clock callback while the note moves
+        self._still_frames = 0
+        self._theme_at = 0                  # when the CSS was last regenerated
         self._cls = "n-" + note["id"]
         if note.get("theme") not in THEMES and note.get("theme") != "custom":
             note["theme"] = "midnight"
@@ -1005,7 +1229,7 @@ class NoteWindow(Gtk.Window):
         menu_btn.set_valign(Gtk.Align.START)
         menu_btn.set_margin_top(4)
         self._build_popover()
-        menu_btn.connect("clicked", lambda *_: self._popover.toggle(menu_btn))
+        menu_btn.connect("clicked", lambda *_: self._popover.toggle(menu_btn, self._sync_settings))
 
         header.pack_start(handle, False, False, 2)
         header.pack_start(titles, True, True, 0)
@@ -1026,6 +1250,8 @@ class NoteWindow(Gtk.Window):
         sw.set_shadow_type(Gtk.ShadowType.NONE)
         sw.set_overlay_scrolling(True)
         sw.add(self.list_box)
+        # moving the keyboard focus to a task scrolls it into view
+        self.list_box.set_focus_vadjustment(sw.get_vadjustment())
         root.pack_start(sw, True, True, 0)
 
         footer = Gtk.Box(spacing=0)
@@ -1084,7 +1310,7 @@ class NoteWindow(Gtk.Window):
 
         box.pack_start(section_label("CARD OPACITY"), False, False, 4)
         op_row = Gtk.Box(spacing=8)
-        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.3, 1.0, 0.02)
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, MIN_ALPHA, 1.0, 0.01)
         self.scale.set_draw_value(False)
         self.scale.set_value(self.note["alpha"])
         self.scale.set_size_request(170, -1)
@@ -1094,6 +1320,19 @@ class NoteWindow(Gtk.Window):
         op_row.pack_start(self.scale, True, True, 0)
         op_row.pack_start(self.scale_label, False, False, 0)
         box.pack_start(op_row, False, False, 0)
+
+        self.readable_check = Gtk.CheckButton(label="Keep text readable")
+        self.readable_check.set_active(self.note.get("readable", True))
+        self.readable_check.set_tooltip_text(
+            "Raises the opacity only where the wallpaper behind the note is too bright or busy for the text")
+        self.readable_check.connect("toggled", self._on_readable)
+        box.pack_start(self.readable_check, False, False, 0)
+        self.floor_label = Gtk.Label(xalign=0)
+        self.floor_label.set_line_wrap(True)
+        self.floor_label.set_max_width_chars(34)
+        self.floor_label.get_style_context().add_class("pop-section")
+        self.floor_label.set_no_show_all(True)
+        box.pack_start(self.floor_label, False, False, 0)
 
         box.pack_start(Gtk.Separator(), False, False, 4)
 
@@ -1152,7 +1391,7 @@ class NoteWindow(Gtk.Window):
         item = new_item()
         self.note["items"].insert(i, item)
         new = self._add_row(item, i)
-        new.entry.grab_focus()
+        new.focus()
         self.changed()
 
     def remove_row(self, row, focus_prev=False):
@@ -1162,13 +1401,14 @@ class NoteWindow(Gtk.Window):
         row.close()
         self.list_box.remove(row)
         if focus_prev and self.rows:
-            self.rows[max(i - 1, 0)].entry.grab_focus_without_selecting()
+            self.rows[max(i - 1, 0)].focus()
         self.changed()
 
     def focus_neighbor(self, row, step):
         i = self.rows.index(row) + step
         if 0 <= i < len(self.rows):
-            self.rows[i].entry.grab_focus()
+            # coming from below, land on the last line; from above, on the first
+            self.rows[i].focus(at_end=step < 0)
         elif i >= len(self.rows):
             self.add_entry.grab_focus()
 
@@ -1224,9 +1464,17 @@ class NoteWindow(Gtk.Window):
 
     # ---- appearance
     def _apply_theme(self):
+        self._theme_at = GLib.get_monotonic_time()
         bd = self.app.backdrop
         under = self._backdrop_color() if bd.available else None
         self._prov.load_from_data(note_css(self.note, self._cls, bd.available, under).encode())
+        # tell the user when the readability floor is overriding their opacity here
+        shown = effective_alpha(self.note, bd.available, under)
+        if shown > self.note["alpha"] + 0.005:
+            self.floor_label.set_text("Shown at %d%% here so the text stays readable" % round(shown * 100))
+            self.floor_label.show()
+        else:
+            self.floor_label.hide()
         for tid, b in self._swatches.items():
             sc = b.get_style_context()
             if tid == self.note["theme"]:
@@ -1266,13 +1514,26 @@ class NoteWindow(Gtk.Window):
         self._apply_theme()
         self.changed()
 
+    def _on_readable(self, check):
+        self.note["readable"] = check.get_active()
+        self._apply_theme()
+        self.changed()
+
     def _on_title(self, entry):
         self.note["title"] = entry.get_text()
         self.set_title(self.note["title"] or "To-do")
         self.changed()
 
-    # ---- delete note (two-click confirm)
+    # ---- delete note (two-click confirm; the last note cannot be deleted)
+    def _sync_settings(self):
+        """Refresh the settings panel each time it opens."""
+        allowed = may_delete_note(len(self.app.windows))
+        self.delete_btn.set_sensitive(allowed)
+        self.delete_btn.set_tooltip_text(None if allowed else "The last note cannot be deleted")
+
     def _on_delete(self, btn):
+        if not may_delete_note(len(self.app.windows)):
+            return
         if not self._delete_armed:
             self._delete_armed = True
             btn.set_property("text", "Click again to confirm")
@@ -1289,7 +1550,43 @@ class NoteWindow(Gtk.Window):
     def _start_move(self, widget, ev):
         if ev.button == 1:
             self.begin_move_drag(1, int(ev.x_root), int(ev.y_root), ev.time)
+            self._follow_moves()
         return True
+
+    def _follow_moves(self):
+        """Track the window position on every frame while it is being dragged.
+
+        The window manager moves the window itself and reports positions only now and then,
+        so the glass would lag behind. Polling once per display frame keeps the blurred
+        wallpaper exactly under the note; the tracking stops after 1.5 s without movement.
+        """
+        self._still_frames = 0
+        if not self._tick_id:
+            self._tick_id = self.add_tick_callback(self._on_tick)
+
+    def _on_tick(self, widget, clock):
+        window = self.get_window()
+        if window is None:
+            self._tick_id = 0
+            return GLib.SOURCE_REMOVE
+        origin = window.get_origin()
+        pos = (origin[-2], origin[-1])
+        if pos != self._pos:
+            self._moved_to(pos)
+            self._still_frames = 0
+        else:
+            self._still_frames += 1
+            if self._still_frames > 90:
+                self._tick_id = 0
+                return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def _moved_to(self, pos):
+        self._pos = pos
+        self.queue_draw()  # the glass must show the wallpaper behind the new spot
+        # adapt the tint to what is behind the note while it moves, at most every 120 ms
+        if GLib.get_monotonic_time() - self._theme_at > 120000:
+            self._apply_theme()
 
     def _start_resize(self, widget, ev):
         if ev.button == 1:
@@ -1351,8 +1648,8 @@ class NoteWindow(Gtk.Window):
 
     def _on_configure(self, widget, ev):
         if (ev.x, ev.y) != self._pos:
-            self._pos = (ev.x, ev.y)
-            self.queue_draw()  # the glass must show the wallpaper behind the new spot
+            self._moved_to((ev.x, ev.y))
+            self._follow_moves()  # moves not started from the handle (keyboard, snapping) too
         if self._geom_timer:
             GLib.source_remove(self._geom_timer)
         self._geom_timer = GLib.timeout_add(500, self._save_geometry)
@@ -1380,6 +1677,10 @@ class App(Gtk.Application):
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
+        # "app.quit" is exported on D-Bus, so `todo-notes --quit` can close a running copy
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", lambda *_: self.quit_app())
+        self.add_action(quit_action)
         screen = Gdk.Screen.get_default()
         base = Gtk.CssProvider()
         base.load_from_data(build_base_css())
@@ -1419,6 +1720,10 @@ class App(Gtk.Application):
         now = dt.datetime.now()
         for w in self.windows:
             w.deadline_check(now)
+        # KDE and XFCE do not announce wallpaper changes through GSettings: poll them here
+        if self.backdrop.refresh():
+            for w in self.windows:
+                w.refresh_backdrop()
         return True
 
     def notify(self, title, body):
@@ -1443,14 +1748,13 @@ class App(Gtk.Application):
         self.windows[-1].add_entry.grab_focus()
 
     def remove_note(self, win):
+        if not may_delete_note(len(self.windows)):
+            return  # the last note stays; the UI disables the button, this is the safety net
         self.store.notes.remove(win.note)
         self.windows.remove(win)
         self.remove_window(win)
         win.cleanup()
         win.destroy()
-        if not self.windows:
-            self.store.notes.append(new_note())
-            self._open(self.store.notes[-1])
         self.store.save_soon()
 
     def quit_app(self):
@@ -1458,11 +1762,45 @@ class App(Gtk.Application):
         self.quit()
 
 
-def main():
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="todo-notes",
+        description="Translucent to-do notes on your desktop. Without options it starts the widget "
+                    "(or does nothing if it is already running).",
+    )
+    parser.add_argument("--version", action="version", version="ToDo Notes " + __version__)
+    parser.add_argument("--quit", action="store_true", help="close the running widget (notes are kept)")
+    return parser.parse_args(argv)
+
+
+def quit_running():
+    """Ask a running copy to quit through D-Bus. Returns True if one was running."""
+    remote = Gio.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+    try:
+        remote.register(None)
+    except GLib.Error:
+        return False
+    if not remote.get_is_remote():
+        return False
+    remote.activate_action("quit", None)
+    connection = remote.get_dbus_connection()
+    if connection is not None:
+        connection.flush_sync(None)  # make sure the message leaves before this process exits
+    return True
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.quit:
+        print("ToDo Notes was asked to quit." if quit_running() else "ToDo Notes is not running.")
+        return 0
+    # a readable name in the top bar and window lists instead of "todo_notes.py"
+    GLib.set_prgname("todo-notes")
+    GLib.set_application_name("ToDo Notes")
     app = App()
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, app.quit_app)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, app.quit_app)
-    return app.run(sys.argv)
+    return app.run(sys.argv[:1])  # options are handled above, not by GApplication
 
 
 if __name__ == "__main__":
