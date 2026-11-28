@@ -10,6 +10,8 @@ A note is a card with a title, a progress bar, a list of tasks and an add field.
 │    3 of 7 done · 1 overdue            │  counter (also a move handle)
 │ ───────────────────────────────────── │  progress
 │ ○  Buy milk                Today  ⋯ × │  task row
+│ ○  Book the flights and the        ⋯ × │  a long task wraps onto as many
+│    hotel for the conference           │  lines as it needs
 │ ●  Send invoice            12 Nov ⋯ × │  completed task
 │ ＋  Add a task                      ◢ │  add field and resize grip
 └───────────────────────────────────────┘
@@ -37,7 +39,10 @@ are past their deadline. Empty rows are not counted.
 | Add below a task | `Enter` inside the task. |
 | Edit | Click the text. |
 | Complete / reopen | Click the round check box. Completed tasks are struck through and dimmed. |
-| Move between tasks | `↑` / `↓`. `↓` from the last task goes to the add field. |
+| Move between tasks | `↑` / `↓`. In a task that wraps over several lines they first move between its lines, then to the neighbouring task. `↓` from the last task goes to the add field. |
+
+Long tasks are never cut off: the text wraps onto as many lines as it needs and re-wraps when you resize the
+note. A task is one paragraph, so `Enter` starts a new task, and line breaks in pasted text become spaces.
 | Delete | `×` on the row; `⋯` → **Delete task**; or `Backspace` in an empty task (focus moves to the previous task). |
 
 ### Task panel (`⋯` on a row)
@@ -97,20 +102,39 @@ task's deadline arrives:
 | Theme swatches | Choose one of seven themes. Each swatch is split: background on one side, accent on the other. |
 | Rainbow swatch | Pick a custom background colour. Text colour switches between light and dark automatically. |
 | Custom accent colour… | Colour of check marks, progress, selected items and the "soon" chip. |
-| Card opacity | 30 % to 100 %. See the note on readability below. |
+| Card opacity | 5 % to 100 %. See the note on readability below. |
+| Keep text readable | On by default. Raises the opacity only where the wallpaper is too bright for the text. Switch it off to always get exactly the opacity you chose. |
 | Sort by deadline | Dated tasks first by date, then undated, completed tasks last. |
 | Delete completed tasks | Removes every ticked task. |
 | Quit widget | Stops the widget until next login (or until you start it again). Nothing is lost. |
-| Delete this note | Click twice: the second click confirms. |
+| Delete this note | Click twice: the second click confirms. Greyed out while it is the only note: the last note cannot be deleted. |
 
 Choosing a theme resets the accent and the opacity to that theme's defaults.
 
+### Quitting and starting again
+
+ToDo Notes has no dock, taskbar or launcher icon. Stop it with **Quit widget** in the `⋯` settings of any
+note, or from a terminal:
+
+```sh
+todo-notes --quit
+```
+
+It exits cleanly and stays closed until the next login. Start it again with `todo-notes` (or
+`python3 todo_notes.py` from a clone that was not installed).
+
+If the widget crashes, the `todo-notes` launcher starts it again after three seconds. After five crashes in
+a row it gives up and writes the reason to `~/.local/state/todo-notes/todo-notes.log`.
+
 ### Opacity and readability
 
-The card is a translucent tint over a blurred copy of your wallpaper. To keep text readable on bright
-wallpapers the widget raises the tint as needed so that text keeps a contrast ratio of at least 6:1 against
-the colour behind it. The check is repeated when the note is moved, resized or recoloured and when the
-wallpaper changes. On a dark area the opacity you chose is used as is.
+The card is a translucent tint over a blurred copy of your wallpaper, and the blur follows the wallpaper live
+while you drag the note. With **Keep text readable** on, the widget raises the tint only where needed, so that
+text keeps a contrast ratio of at least 4.5:1 (the WCAG AA level for body text) against the colour behind
+it. On dark areas the opacity you chose is used as is; over a bright area the panel shows the opacity
+actually used ("Shown at 64 % here…"). The tint adapts while the note moves, and again when it is resized
+or recoloured and when the wallpaper changes. Switch the option off for full transparency everywhere, at
+the cost of legibility on bright wallpapers.
 
 ## Data file
 

@@ -22,8 +22,8 @@ The syntax is [GTK 3 CSS](https://docs.gtk.org/gtk3/css-overview.html), which is
 | `.note-title` | the title field |
 | `.counter` | the `3 of 7 done` line |
 | `.item-row` | one task row |
-| `.item-entry` | a task's text field |
-| `.item-entry.done` | text of a completed task |
+| `.item-text` | a task's text (a wrapping text view; style its colours on `.item-text text`) |
+| `.item-text.done` | a completed task |
 | `.add-entry` | the "Add a task" field |
 | `.due-chip` | the deadline chip; `.due-overdue`, `.due-today`, `.due-soon`, `.due-later`, `.due-done` by state |
 | `.grip` | the move handle and the resize grip |
@@ -37,7 +37,7 @@ Use a different font and larger task text:
 
 ```css
 .note-window { font-family: "Inter", "Cantarell", sans-serif; }
-.item-entry  { font-size: 12pt; }
+.item-text   { font-size: 12pt; }
 ```
 
 Make the title lighter and smaller:
@@ -96,7 +96,7 @@ Two constants near the top of `todo_notes.py` control the blur strength:
 | `BLUR_DIV` | `5` | an extra down-then-up scale by this factor; larger means blurrier |
 
 The total blur radius is roughly `LOAD_DIV × BLUR_DIV` pixels (20 by default). The readability floor
-(`legible_alpha`, target contrast 6:1) is in the same file.
+(`READABLE_CONTRAST`, 4.5:1) and the lowest opacity the slider offers (`MIN_ALPHA`, 5 %) are in the same file.
 
 ## Other settings
 

@@ -32,11 +32,19 @@ TODO_NOTES_DATA=/tmp/dev-notes.json python3 todo_notes.py
 ```sh
 python3 -m unittest discover -s tests -v   # no display needed
 ruff check .                                # optional, the CI runs it
-bash -n contrib/install.sh                  # shell syntax
+bash -n install.sh                          # shell syntax
 ```
 
 The tests cover everything that does not need a screen. Please add a test with every change to date
-handling, colours, storage or CSS generation.
+handling, colours, storage, wallpaper detection or CSS generation.
+
+To try the installer without touching your own setup, point `HOME` at a scratch folder:
+
+```sh
+HOME=$(mktemp -d) XDG_CONFIG_HOME= XDG_DATA_HOME= XDG_STATE_HOME= bash install.sh --no-start --yes
+```
+
+The CI runs the same install, then `todo-notes --version` and `--purge`.
 
 ## Manual checklist
 
@@ -50,6 +58,7 @@ throw-away data file and check:
 - [ ] The task panel and the settings panel are not clipped, close with `Esc` and on outside click
 - [ ] Drag a note: the blurred background follows it, and the text stays readable on bright and dark areas
 - [ ] Change theme, custom colour, accent and opacity; restart; the settings are kept
+- [ ] A long task wraps onto several lines; making the note narrower or wider re-wraps it, nothing is cut off
 - [ ] Resize a note; restart; the size is kept
 - [ ] Two notes at once, and deleting one
 - [ ] No traceback in the terminal

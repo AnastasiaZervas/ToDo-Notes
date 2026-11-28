@@ -18,12 +18,13 @@ A clear description of the problem. Add a screenshot for visual issues.
 - Distribution and version:
 - Desktop environment and version:
 - Session type (`echo $XDG_SESSION_TYPE`):
+- `todo-notes --version`:
 - `python3 --version`:
-- Started how (terminal, systemd service, autostart):
+- Installed how (install command, clone, by hand):
 - Wallpaper type (single image, slideshow):
 
 **Output**
-Terminal output, or `journalctl --user -u todo-notes -n 100`:
+The log `~/.local/state/todo-notes/todo-notes.log`, or the terminal output:
 
 ```
 paste here
