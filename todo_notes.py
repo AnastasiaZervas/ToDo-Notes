@@ -78,7 +78,7 @@ try:  # lets GTK hand us a real cairo.Context in draw handlers (python3-gi-cairo
 except (ImportError, ValueError):
     CAIRO_OK = False
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 APP_ID = "org.local.TodoNotes"
 DATA_DIR = os.path.join(
     os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "todo-notes"
