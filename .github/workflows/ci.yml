@@ -19,15 +19,29 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-gi python3-gi-cairo \
-            gir1.2-gtk-3.0 gir1.2-gdkpixbuf-2.0 gir1.2-pango-1.0
+            gir1.2-gtk-3.0 gir1.2-gdkpixbuf-2.0 gir1.2-pango-1.0 libnotify-bin
 
       - name: Syntax checks
         run: |
           /usr/bin/python3 -m py_compile todo_notes.py
-          bash -n contrib/install.sh
+          bash -n install.sh
 
       - name: Unit tests
         run: /usr/bin/python3 -m unittest discover -s tests -v
+
+      - name: Installer smoke test (scratch home)
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
+          bash install.sh --no-start --yes
+          test -x "$HOME/.local/bin/todo-notes"
+          test -f "$HOME/.config/autostart/todo-notes.desktop"
+          test -f "$HOME/.local/lib/todo-notes/todo_notes.py"
+          "$HOME/.local/bin/todo-notes" --version
+          "$HOME/.local/bin/todo-notes" --purge
+          test ! -e "$HOME/.local/lib/todo-notes"
+          test ! -e "$HOME/.config/autostart/todo-notes.desktop"
 
   lint:
     name: Lint

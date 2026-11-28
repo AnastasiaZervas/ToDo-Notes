@@ -1,139 +1,123 @@
 # Installation guide
 
-ToDo Notes runs straight from a checkout of the repository. There is nothing to compile and no package to
-install with pip.
-
-## 1. Check that your system is supported
-
-- A Linux desktop session running on **X11**. Check with `echo $XDG_SESSION_TYPE`: it should print `x11`.
-  On Wayland, see [Limitations](../README.md#limitations).
-- GNOME is the tested desktop.
-- Python 3.9 or newer: `python3 --version`.
-
-## 2. Install the dependencies
-
-| Package role | Debian / Ubuntu | Fedora | Arch |
-|---|---|---|---|
-| Python bindings for GTK | `python3-gi` | `python3-gobject` | `python-gobject` |
-| cairo support (blurred backdrop) | `python3-gi-cairo` | `python3-cairo` | `python-cairo` |
-| GTK 3 and image loading | `gir1.2-gtk-3.0` `gir1.2-gdkpixbuf-2.0` | `gtk3` `gdk-pixbuf2` | `gtk3` `gdk-pixbuf2` |
-| Notifications (optional) | `libnotify-bin` | `libnotify` | `libnotify` |
+## The one-line install
 
 ```sh
-# Debian / Ubuntu
-sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gdkpixbuf-2.0 libnotify-bin
-
-# Fedora
-sudo dnf install python3-gobject python3-cairo gtk3 gdk-pixbuf2 libnotify
-
-# Arch
-sudo pacman -S python-gobject python-cairo gtk3 gdk-pixbuf2 libnotify
+curl -fsSL https://raw.githubusercontent.com/AnastasiaZervas/ToDo-Notes/main/install.sh | bash
 ```
 
-Without `python3-gi-cairo` the widget still works, but cards are drawn almost opaque instead of frosted.
-Without `libnotify` there are no deadline notifications; the deadline chips still work.
+That is all. The same command also **updates** an existing installation. Read on for what it does, how to
+check it first, and how to install by hand.
 
-## 3. Get the code
+## What the installer does
+
+1. **Checks the dependencies**: Python 3 with GTK 3 bindings (required), cairo bindings for the frosted
+   background and `notify-send` for reminders (both optional).
+2. If something is missing, it names the packages for your distribution and **asks** before installing them
+   with `sudo` (apt on Debian/Ubuntu/Mint, dnf on Fedora, zypper on openSUSE, pacman on Arch). Answering
+   *no* stops the installation only when a required package is missing.
+3. **Downloads** the latest code from GitHub over HTTPS into a temporary folder, or uses the files next to the
+   script when you run it from a clone.
+4. **Stops** a running copy, and removes the systemd service used by version 0.1.0 if it is present.
+5. **Installs** for the current user only:
+
+   | File | Purpose |
+   |---|---|
+   | `~/.local/lib/todo-notes/todo_notes.py` | the program |
+   | `~/.local/lib/todo-notes/install.sh` | kept for `todo-notes --uninstall` |
+   | `~/.local/bin/todo-notes` | the `todo-notes` command; restarts the widget if it crashes |
+   | `~/.config/autostart/todo-notes.desktop` | starts it at login |
+   | `~/.local/share/icons/hicolor/scalable/apps/todo-notes.svg` | icon shown in startup-applications settings |
+
+6. **Starts** the widget (when run inside a graphical session).
+
+Your notes (`~/.local/share/todo-notes/`) are never touched by installing, updating or uninstalling. Only
+`--purge` deletes them.
+
+The script is written so that an interrupted download runs nothing: all of it is inside one function that
+is called on the last line. Prompts are read from the terminal even though the script arrives through a pipe.
+
+### Options
 
 ```sh
-git clone https://github.com/AnastasiaZervas/ToDo-Notes.git todo-notes
-cd todo-notes
+bash install.sh --yes        # install missing packages without asking (scripts, provisioning)
+bash install.sh --no-start   # install but do not start now
+bash install.sh --uninstall  # remove the program, keep the notes
+bash install.sh --purge      # remove the program and the notes
 ```
 
-Choose a permanent location, for example `~/.local/share/todo-notes-app` or `~/apps/todo-notes`. The
-start-at-login setup points at this directory, so do not move it afterwards (if you do, run the installer
-again).
-
-## 4. Verify the dependencies
+Through the pipe, pass options after `bash -s --`:
 
 ```sh
-bash contrib/install.sh check
+curl -fsSL https://raw.githubusercontent.com/AnastasiaZervas/ToDo-Notes/main/install.sh | bash -s -- --yes
 ```
 
-It prints `dependencies ok`, or tells you exactly what is missing.
+To install a specific tag or branch, set `TODO_NOTES_REF`, for example `TODO_NOTES_REF=v0.2.0`.
 
-## 5. Try it
+## Check the script first
 
 ```sh
-python3 todo_notes.py
+curl -fsSLO https://raw.githubusercontent.com/AnastasiaZervas/ToDo-Notes/main/install.sh
+less install.sh
+bash install.sh
 ```
 
-A note called **To-do** appears on your desktop. Type a task in the add field, press `Enter`, and you are
-done. Leave the terminal open to see any warnings. Close the widget with `⋯` in the note header, then
-**Quit widget**, or with `Ctrl+C` in the terminal.
+Or clone the repository and run `./install.sh` from it.
 
-To experiment without touching real notes, use a throw-away data file:
+## Starting, quitting, autostart
 
-```sh
-TODO_NOTES_DATA=/tmp/try-notes.json python3 todo_notes.py
-```
+- ToDo Notes has **no dock, taskbar or application-menu icon**. It lives on the desktop.
+- **Quit**: `⋯` on any note → **Quit widget**, or `todo-notes --quit`. It stays closed until the next login.
+- **Start**: `todo-notes`, or log out and in.
+- **Autostart** is a standard XDG autostart entry, so most desktops list it in their own settings, where you
+  can switch it off:
 
-## 6. Start it at login
+  | Desktop | Where |
+  |---|---|
+  | GNOME | no built-in panel for such entries: add the line `Hidden=true` to `~/.config/autostart/todo-notes.desktop` |
+  | KDE Plasma | *System Settings* → *Autostart* |
+  | XFCE | *Settings* → *Session and Startup* → *Application Autostart* |
+  | Cinnamon | *System Settings* → *Startup Applications* |
+  | MATE | *Control Center* → *Startup Applications* |
 
-Pick one.
-
-### Option A: systemd user service (recommended)
-
-```sh
-bash contrib/install.sh
-```
-
-This writes `~/.config/systemd/user/todo-notes.service` for this checkout, enables it for every login and
-starts it now. Unlike a plain autostart entry, systemd restarts the widget if it crashes. "Quit widget" exits
-cleanly and is not restarted.
-
-```sh
-systemctl --user status todo-notes      # is it running?
-systemctl --user restart todo-notes     # after updating the code
-systemctl --user stop todo-notes        # stop until next login
-journalctl --user -u todo-notes -f      # live log
-```
-
-### Option B: XDG autostart entry
-
-For desktops without systemd user sessions:
-
-```sh
-bash contrib/install.sh autostart
-```
-
-This writes `~/.config/autostart/todo-notes.desktop`. There is no automatic restart after a crash.
-
-### Manual systemd setup
-
-If you prefer not to run the script, copy `contrib/todo-notes.service.in` to
-`~/.config/systemd/user/todo-notes.service`, replace `@PYTHON@` with the output of `command -v python3` and
-`@APP@` with the absolute path of `todo_notes.py`, then:
-
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now todo-notes.service
-```
+  Updating with the installer keeps autostart switched off if you switched it off.
 
 ## Updating
 
-```sh
-cd todo-notes
-git pull
-systemctl --user restart todo-notes     # if you use the service
-```
-
-Your notes are upgraded automatically if the file format changed (see the [changelog](../CHANGELOG.md)).
-An older widget that is still running keeps the old code until restarted, because the widget allows
-only one instance.
+Run the install command again. It replaces the program, keeps your notes and settings, and restarts the widget.
+File-format changes are migrated automatically when the new version loads your notes.
 
 ## Uninstalling
 
 ```sh
-bash contrib/install.sh uninstall    # removes the service and the autostart entry
-rm -r path/to/todo-notes           # removes the program
+todo-notes --uninstall    # program, autostart entry and icon; notes are kept
+todo-notes --purge        # the above plus your notes and style overrides
 ```
 
-Your notes stay in `~/.local/share/todo-notes/`. Delete that directory too (and
-`~/.config/todo-notes/` if you created style overrides) to remove everything.
+If the `todo-notes` command is gone already, run `bash ~/.local/lib/todo-notes/install.sh --uninstall`,
+or download `install.sh` again and run it with `--uninstall`.
 
-## Next
+## Installing by hand
 
-- [Usage guide](USAGE.md): every control, shortcuts, deadlines, reminders
-- [Customization](CUSTOMIZATION.md)
-- [Troubleshooting](TROUBLESHOOTING.md)
+If you prefer no installer at all:
+
+1. Install the packages listed in the [README](../README.md#requirements).
+2. Put `todo_notes.py` anywhere and run `python3 /path/to/todo_notes.py`.
+3. For autostart, create `~/.config/autostart/todo-notes.desktop`:
+
+   ```ini
+   [Desktop Entry]
+   Type=Application
+   Name=ToDo Notes
+   Exec=python3 /path/to/todo_notes.py
+   Terminal=false
+   ```
+
+This skips the crash-restarting launcher and the `todo-notes` command.
+
+## Upgrading from 0.1.0
+
+Version 0.1.0 started through a systemd user service, which never starts on desktops that do not use
+systemd's graphical session (XFCE, MATE, Cinnamon, LXQt). The installer removes that service
+automatically and switches to the autostart entry. Your notes stay where they are. If you cloned the
+repository only to install it, you can delete the clone afterwards.
